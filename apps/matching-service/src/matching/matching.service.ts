@@ -66,14 +66,24 @@ export class MatchingService implements OnModuleInit {
 
       // ========================================================================
       // CASO EXPERIMENTAL: Invocar RPC match_projects_for_student (IA + pgvector)
+      // o modo in_memory (Baseline C3c) si MATCHING_MODE === 'in_memory'
       // ========================================================================
-      const { data: matches, error: rpcError } = await this.supabase.getClient<Database>()
-        .rpc('match_projects_for_student' as any, {
-          p_student_id: userId,
-          match_threshold: 0.0,
-          match_limit: limit,
-          page_offset: (page - 1) * limit
-        } as any);
+      let matches: any[] | null = null;
+      let rpcError: any = null;
+
+      if (process.env.MATCHING_MODE === 'in_memory') {
+        matches = await this.matchInMemory(userId, limit, (page - 1) * limit);
+      } else {
+        const res = await this.supabase.getClient<Database>()
+          .rpc('match_projects_for_student' as any, {
+            p_student_id: userId,
+            match_threshold: 0.0,
+            match_limit: limit,
+            page_offset: (page - 1) * limit
+          } as any);
+        matches = res.data as any[] | null;
+        rpcError = res.error;
+      }
 
       const duration = Date.now() - startTime;
 
@@ -247,5 +257,55 @@ export class MatchingService implements OnModuleInit {
 
     this.logger.log(`Match ${matchId} actualizado a estado: ${status}`);
     return { success: true };
+  }
+
+  private cachedProjectVectors: { id: string; title: string; description: string; embedding: number[] }[] | null = null;
+
+  private async matchInMemory(userId: string, limit: number, offset: number): Promise<any[]> {
+    const client = this.supabase.getClient<Database>();
+    const { data: studentRow } = await client
+      .from('student_profiles')
+      .select('embedding')
+      .eq('id', userId)
+      .single();
+
+    const studentVec: number[] = typeof studentRow?.embedding === 'string'
+      ? JSON.parse(studentRow.embedding)
+      : (studentRow?.embedding || []);
+
+    if (!this.cachedProjectVectors) {
+      const { data: projects } = await client
+        .from('projects')
+        .select('id, title, description, embedding')
+        .eq('status', 'open')
+        .is('deleted_at', null);
+
+      this.cachedProjectVectors = (projects || [])
+        .filter((p: any) => p.embedding)
+        .map((p: any) => ({
+          id: p.id,
+          title: p.title,
+          description: p.description,
+          embedding: typeof p.embedding === 'string' ? JSON.parse(p.embedding) : p.embedding
+        }));
+    }
+
+    const scored = this.cachedProjectVectors.map((p) => {
+      let dot = 0, normA = 0, normB = 0;
+      const len = Math.min(studentVec.length, p.embedding.length);
+      for (let i = 0; i < len; i++) {
+        const a = studentVec[i] ?? 0;
+        const b = p.embedding[i] ?? 0;
+        dot += a * b;
+        normA += a * a;
+        normB += b * b;
+      }
+      const denom = Math.sqrt(normA) * Math.sqrt(normB);
+      const similarity = denom > 0 ? dot / denom : 0;
+      return { id: p.id, title: p.title, description: p.description, similarity };
+    });
+
+    scored.sort((a, b) => b.similarity - a.similarity);
+    return scored.slice(offset, offset + limit);
   }
 }
